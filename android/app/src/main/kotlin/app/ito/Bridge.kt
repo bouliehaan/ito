@@ -23,6 +23,7 @@ import android.telephony.ims.ImsReasonInfo
 import android.telephony.ims.ImsRegistrationAttributes
 import android.telephony.ims.RegistrationManager
 import android.util.Log
+import app.ito.link.Ctl
 import app.ito.link.DhKey
 import app.ito.link.Group
 import app.ito.link.GroupEngine
@@ -54,6 +55,13 @@ class Bridge(val ctx: Context) : PhoneHost {
     val calls = Calls(this)
     val link = PhoneLink(this, log = { Log.w("ito-link", it) })
     val wall = WallReporter(this)
+
+    /** Pairing for scripts on the phone itself; reached only through BridgeService.dump (see Ctl). */
+    val ctl = Ctl(link, object : Ctl.Pins {
+        override val fingerprint get() = keys.fingerprint
+        override fun peers() = keys.peers().map { it.key to it.name }
+        override fun unpin(key: ByteArray) { keys.unpin(key); changed() }
+    })
 
     @Volatile var service: BridgeService? = null
 

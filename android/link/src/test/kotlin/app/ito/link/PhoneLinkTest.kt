@@ -125,6 +125,53 @@ class PhoneLinkTest {
         assertTrue(host.pinned.isEmpty())
     }
 
+    private val ctl = Ctl(link, object : Ctl.Pins {
+        override val fingerprint get() = Ctl.fingerprint(host.staticKey.pub)
+        override fun peers() = host.pinned.map { it to "test mac" }
+        override fun unpin(key: ByteArray) { host.pinned.removeIf { it.contentEquals(key) } }
+    })
+
+    private fun waitFor(what: String, f: () -> String): String {
+        val deadline = System.currentTimeMillis() + 5_000
+        while (System.currentTimeMillis() < deadline) { val v = f(); if (v.startsWith(what)) return v; Thread.sleep(20) }
+        throw AssertionError("never $what: ${f()}")
+    }
+
+    @Test
+    fun ctlPairsOnlyWithTheCodeOnScreen() {
+        assertEquals("closed", ctl.run(listOf("pair-status")))
+        assertEquals("open 60s", ctl.run(listOf("pair-open", "60")))
+        val mac = Mac()
+        assertEquals("pairing", mac.connect(link.boundPort).getString("state"))
+        val code = mac.pair()
+        assertEquals("code $code test mac", waitFor("code") { ctl.run(listOf("pair-status")) })
+        val wrong = ((code.toInt() + 1) % 1_000_000).toString().padStart(6, '0')
+        assertTrue(ctl.run(listOf("pair-accept", wrong)).startsWith("error"))
+        assertTrue(ctl.run(listOf("pair-accept", "12")).startsWith("error"))
+        assertTrue("a wrong code pins nothing", host.pinned.isEmpty())
+        assertEquals("accepted", ctl.run(listOf("pair-accept", code)))
+        mac.send(JSONObject().put("t", "pair.ok"))
+        assertEquals("trusted", mac.next().getString("state"))
+        assertEquals("${Ctl.fingerprint(mac.key.pub)} test mac", ctl.run(listOf("peers")))
+        assertEquals(Ctl.fingerprint(host.staticKey.pub), ctl.run(listOf("identity")))
+        assertEquals("closed", ctl.run(listOf("pair-status")))
+    }
+
+    @Test
+    fun ctlUnpinForgetsTheMacAndDropsItsSession() {
+        val mac = Mac()
+        host.pinned += mac.key.pub
+        assertEquals("trusted", mac.connect(link.boundPort).getString("state"))
+        assertEquals("unpinned 0", ctl.run(listOf("unpin", "00000000")))
+        assertEquals("unpinned 1", ctl.run(listOf("unpin", Ctl.fingerprint(mac.key.pub))))
+        assertTrue(host.pinned.isEmpty())
+        val deadline = System.currentTimeMillis() + 5_000
+        while (link.trustedCount != 0 && System.currentTimeMillis() < deadline) Thread.sleep(20)
+        assertEquals("its session is gone", 0, link.trustedCount)
+        assertEquals("none", ctl.run(listOf("peers")))
+        assertEquals("refused", Mac(mac.key).connect(link.boundPort).getString("state"))
+    }
+
     @Test
     fun rejectingTheCodeOnThePhonePinsNothing() {
         link.openPairing()

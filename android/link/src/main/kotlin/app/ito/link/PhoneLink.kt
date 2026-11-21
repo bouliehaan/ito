@@ -98,6 +98,29 @@ class PhoneLink(
         if (ok) p.localOk() else p.pairNo("rejected on the phone")
     }
 
+    /** Pairing as a script sees it (see [Ctl]): closed, open, a Mac connecting, or its code. */
+    fun pairingState(): String {
+        val p = pairing
+        val c = p?.shownCode
+        return when {
+            c != null -> "code $c ${p.macName}"
+            p != null -> "connecting ${p.macName}"
+            pairingOpen -> "open"
+            else -> "closed"
+        }
+    }
+
+    /** Yes to pairing, but only for the code the caller was shown on the Mac: never a blind yes. */
+    fun confirmPairingCode(code: String): Boolean {
+        val p = pairing ?: return false
+        if (p.shownCode == null || p.shownCode != code) return false
+        p.localOk()
+        return true
+    }
+
+    /** A Mac that is no longer pinned loses its open session too. */
+    fun drop(key: ByteArray) = sessions.filter { it.isKey(key) }.forEach { it.close() }
+
     /** To every trusted Mac. */
     fun broadcast(msg: JSONObject) = sessions.filter { it.trusted }.forEach { it.post(msg) }
 
@@ -143,7 +166,9 @@ class PhoneLink(
         }
 
         private var phoneNonce: ByteArray? = null
-        private var code: String? = null
+        @Volatile private var code: String? = null
+        internal val shownCode get() = code
+        internal fun isKey(key: ByteArray) = ch.remoteStatic.contentEquals(key)
         @Volatile private var localOk = false
         @Volatile private var remoteOk = false
 

@@ -37,10 +37,32 @@ public final class LinkClient {
         let endpoint: NWEndpoint
 
         /// A phone typed in by address, for networks where Bonjour does not get through.
-        public static func manual(_ hostPort: String) -> Found? {
+        /// With a fingerprint, pairing goes ahead only if the phone there has that key.
+        public static func manual(_ hostPort: String, fingerprint: String? = nil) -> Found? {
             guard let ep = LinkClient.endpoint(hostPort) else { return nil }
-            return Found(name: hostPort, fingerprint: nil, endpoint: ep)
+            return Found(name: hostPort, fingerprint: fingerprint, endpoint: ep)
         }
+    }
+
+    enum Admit: Equatable {
+        case proceed
+        case drop
+        case wrongKey(String)
+    }
+
+    /// Whether a phone that just finished the handshake gets to talk. A pairing someone asked
+    /// for may replace the pinned phone (ito reinstalled on it: new key, same phone, and the
+    /// numeric comparison still has to pass); it must have the key it was picked by, if known.
+    /// Anything else must be the pinned phone.
+    static func admit(remote: Data, pinned: Data?, pairing: Found?) -> Admit {
+        if let pairing {
+            if let want = pairing.fingerprint, Sas.fingerprint(remote) != want.lowercased() {
+                return .wrongKey("that phone's key is \(Sas.fingerprint(remote)), not \(want.lowercased())")
+            }
+            return .proceed
+        }
+        guard let pinned else { return .drop }
+        return pinned == remote ? .proceed : .wrongKey("its key does not match the paired phone")
     }
 
     public weak var delegate: LinkDelegate?
@@ -386,19 +408,21 @@ public final class LinkClient {
                 self.phoneName = (hello["name"] as? String) ?? "phone"
                 guard let rs = h.remoteStatic else { return self.fail("no phone key") }
                 self.remoteStatic = rs
-                if let pinned = self.identity.phone {
-                    guard pinned.key == rs else {
-                        // An ito phone with a different key now has the remembered address
-                        // (the router handed it out again): forget the address, keep looking.
-                        if self.viaLastAddress {
-                            self.lastAddress = nil
-                            return self.fail("the phone moved to a new address")
-                        }
-                        // Somebody answered as our phone with a different key. Never talk to it.
-                        return self.fail("refusing \(self.phoneName): its key does not match the paired phone. if you reinstalled ito on the phone, forget it here and pair again.", retry: false)
-                    }
-                } else if self.pairTarget == nil {
+                switch Self.admit(remote: rs, pinned: self.identity.phone?.key, pairing: self.pairTarget) {
+                case .proceed:
+                    break
+                case .drop:
                     return self.drop()
+                case .wrongKey(let why):
+                    // An ito phone with a different key now has the remembered address
+                    // (the router handed it out again): forget the address, keep looking.
+                    if self.pairTarget == nil, self.viaLastAddress {
+                        self.lastAddress = nil
+                        return self.fail("the phone moved to a new address")
+                    }
+                    // Somebody answered as our phone with a different key. Never talk to it.
+                    self.pairTarget = nil
+                    return self.fail("refusing \(self.phoneName): \(why). if you reinstalled ito on the phone, pair it again (the messages here are kept).", retry: false)
                 }
                 let macHello: [String: Any] = ["name": Host.current().localizedName ?? "mac", "v": 1]
                 self.writeFrame(try h.writeMessage(try JSONSerialization.data(withJSONObject: macHello)))

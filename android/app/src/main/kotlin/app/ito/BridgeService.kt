@@ -14,6 +14,8 @@ import android.content.pm.ServiceInfo
 import android.os.IBinder
 import android.os.PowerManager
 import android.util.Log
+import java.io.FileDescriptor
+import java.io.PrintWriter
 
 /**
  * Keeps the bridge alive. The phone might be on a charger in a drawer or in a
@@ -48,6 +50,18 @@ class BridgeService : Service() {
     }
 
     override fun onBind(intent: Intent?): IBinder? = null
+
+    /**
+     * `adb shell dumpsys activity service app.ito/.BridgeService ctl <command>`: pairing from a
+     * script (app.ito.link.Ctl lists the commands). Android delivers a service's dump only to
+     * callers holding android.permission.DUMP, i.e. the shell, root and the system: that is the
+     * whole access check, and it is why this is a dump and not an intent or a socket.
+     */
+    override fun dump(fd: FileDescriptor?, writer: PrintWriter, args: Array<out String>?) {
+        val a = args?.toList().orEmpty()
+        if (a.firstOrNull() == "ctl") writer.println(bridge.ctl.run(a.drop(1)))
+        else writer.println("ito: ${bridge.linked} mac(s) linked, pairing ${bridge.link.pairingState()}")
+    }
 
     private val power = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context, intent: Intent) = refresh()

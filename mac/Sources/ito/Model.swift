@@ -128,6 +128,7 @@ final class AppModel: ObservableObject, LinkDelegate {
         }
         rebuild()
         link.start()
+        if !scratch { startControl() }
         // After sleep the old connection is usually dead; check now rather than at the next ping.
         NSWorkspace.shared.notificationCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.link.reconnectNow() }
@@ -299,6 +300,8 @@ final class AppModel: ObservableObject, LinkDelegate {
     @Published var unreachableSince: Date?
     /// The paired phone, mirrored from the Keychain for the views (never read it per render).
     @Published var paired: Identity.Phone?
+    /// The control socket scripts pair through (ControlExt.swift); nil in scratch runs.
+    var controlServer: ControlServer?
     private var caughtUpFrom: (sms: Int64, calls: Int64)?
 
     /// Texts and missed calls that came in while the link was down arrive with the catch-up
