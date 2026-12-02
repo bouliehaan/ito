@@ -9,7 +9,7 @@ kotlin {
 
 dependencies {
     implementation(project(":link"))
-    implementation("org.json:json:20240303")
+    implementation("org.json:json:20260814")
 }
 
 application {

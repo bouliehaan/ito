@@ -9,8 +9,8 @@ kotlin {
 dependencies {
     // Android ships org.json in the framework, so the app gets it for free.
     // On the host (tests, :fakephone) it has to come from Maven.
-    compileOnly("org.json:json:20240303")
-    testImplementation("org.json:json:20240303")
+    compileOnly("org.json:json:20260814")
+    testImplementation("org.json:json:20260814")
     testImplementation("junit:junit:4.13.2")
 }
 
