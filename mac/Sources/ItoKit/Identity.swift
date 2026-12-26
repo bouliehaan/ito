@@ -14,7 +14,7 @@ public final class Identity: @unchecked Sendable {
     public struct KeychainRefused: Error, CustomStringConvertible {
         public let status: OSStatus
         public var description: String {
-            "the Keychain didn't hand over ito's keys (\(status)). quit and reopen ito, enter your Mac password and choose Always Allow."
+            "the Keychain didn't hand over this app's keys (\(status)). Quit and reopen it, enter your Mac password and choose Always Allow."
         }
     }
 

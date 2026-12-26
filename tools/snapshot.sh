@@ -9,8 +9,8 @@ PORT=46969
 (cd "$ROOT/android" && ./gradlew -q :fakephone:installDist)
 (cd "$ROOT/mac" && ./build.sh debug >/dev/null)
 PHONE_DIR="$(mktemp -d)"
-# The fake phone's side of the story: two replies to the group, then a call.
-( sleep 14; echo "in +15550100001 8 works for me"; sleep 1.5; echo "in +15550100002 same. jo's driving"; sleep 9; echo "ring +15550100004"; sleep 40 ) \
+# The fake phone's side of the story: two replies to the group. The calls are painted by the app.
+( sleep 14; echo "in +15550100001 8 works for me"; sleep 1.5; echo "in +15550100002 same. jo's driving"; sleep 60 ) \
   | "$ROOT/android/fakephone/build/install/fakephone/bin/fakephone" --port $PORT --auto --no-mdns --dir "$PHONE_DIR" > "$OUT/fakephone.log" 2>&1 &
 PHONE=$!
 trap 'kill $PHONE 2>/dev/null; rm -rf "$PHONE_DIR"' EXIT

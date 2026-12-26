@@ -72,6 +72,10 @@ public final class LinkClient {
         didSet { queue.async { self.kick() } }
     }
 
+    /// Dev runs: no looking around the network, and no remembered address, which would
+    /// replace the real app's. Set before `start`.
+    public var isolated = false
+
     private let queue = DispatchQueue(label: "ito.link")
     private var browser: NWBrowser?
     private var found: [String: Found] = [:]
@@ -102,18 +106,19 @@ public final class LinkClient {
 
     /// Long enough for a slow Wi-Fi handshake, short enough that a stall is noticed.
     var attemptTimeout: TimeInterval = 10
-    static let localNetworkHelp = "macOS is blocking ito from the local network. System Settings → Privacy & Security → Local Network → turn ito on."
+    static let localNetworkHelp = "macOS is blocking this app from the local network. In System Settings → Privacy & Security → Local Network, turn ito on."
 
     /// Where the phone last answered (IPv4, or IPv6 with its interface), tried when Bonjour
     /// can't see it: some networks, and some phones with the screen off, drop multicast.
     private var lastAddress: NWEndpoint? {
         get {
             let d = UserDefaults.standard
-            guard let host = d.string(forKey: "ito.lastHost"), let port = NWEndpoint.Port(rawValue: UInt16(clamping: d.integer(forKey: "ito.lastPort"))),
+            guard !isolated, let host = d.string(forKey: "ito.lastHost"), let port = NWEndpoint.Port(rawValue: UInt16(clamping: d.integer(forKey: "ito.lastPort"))),
                   port.rawValue != 0 else { return nil }
             return .hostPort(host: NWEndpoint.Host(host), port: port)
         }
         set {
+            guard !isolated else { return }
             let d = UserDefaults.standard
             if case let .hostPort(host, port)? = newValue {
                 d.set("\(host)", forKey: "ito.lastHost")
@@ -227,7 +232,7 @@ public final class LinkClient {
     // MARK: discovery
 
     private func browse() {
-        guard browser == nil else { return }
+        guard browser == nil, !isolated else { return }
         let b = NWBrowser(for: .bonjourWithTXTRecord(type: "_ito._tcp", domain: nil), using: .tcp)
         b.browseResultsChangedHandler = { [weak self] results, _ in
             guard let self else { return }
@@ -422,7 +427,7 @@ public final class LinkClient {
                     }
                     // Somebody answered as our phone with a different key. Never talk to it.
                     self.pairTarget = nil
-                    return self.fail("refusing \(self.phoneName): \(why). if you reinstalled ito on the phone, pair it again (the messages here are kept).", retry: false)
+                    return self.fail("refusing \(self.phoneName): \(why). If you reinstalled the app on the phone, pair it again (the messages here are kept).", retry: false)
                 }
                 let macHello: [String: Any] = ["name": Host.current().localizedName ?? "mac", "v": 1]
                 self.writeFrame(try h.writeMessage(try JSONSerialization.data(withJSONObject: macHello)))

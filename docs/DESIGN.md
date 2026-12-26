@@ -179,7 +179,7 @@ posts its heartbeat late; a text wakes it, and it holds a wake lock until the wa
 ## the Mac app
 
 SwiftUI, no Xcode project: SwiftPM builds, `mac/build.sh` assembles the bundle. 2 MB.
-`ItoKit` holds everything that is not UI and is what the tests exercise. Look: the
-samo-server console. Neutral black → grey → white, Office Code Pro, hard corners, white
-as the only accent, `//` section heads, `>` command titles, corner ticks on cards. ito
-is always lowercase.
+`ItoKit` holds everything that is not UI and is what the tests exercise. Look: a
+native Mac app, laid out like Mail (sidebar, list, reading pane), in the system font and
+macOS's own glass. Black and white over the blurred desktop, one cream highlight, a blue
+dot for unread; light or dark with the Mac. The name appears nowhere inside it.

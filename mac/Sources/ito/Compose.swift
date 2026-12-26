@@ -1,42 +1,43 @@
 import ItoKit
 import SwiftUI
 
-/// Pick people by name or number. Used by "new" and by the group editor.
+/// Pick people by name or number. Used by "New Message" and by the group editor.
 struct RecipientPicker: View {
     @EnvironmentObject var model: AppModel
     @Binding var chosen: [String]
     @State private var query = ""
+    @FocusState private var focused: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            if !chosen.isEmpty {
-                FlowRow(items: chosen) { n in
-                    HStack(spacing: 8) {
-                        Text(model.displayName(n)).font(Theme.mono(13))
-                        Button("×") { chosen.removeAll { $0 == n } }.buttonStyle(.plain).foregroundStyle(Theme.muted)
+        VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 8) {
+                if !chosen.isEmpty {
+                    FlowRow(items: chosen) { n in
+                        HStack(spacing: 6) {
+                            Avatar(number: n, name: model.displayName(n), size: 20)
+                            Text(model.displayName(n)).font(.system(size: 13))
+                            Button { chosen.removeAll { $0 == n } } label: { Image(systemName: "xmark").font(.system(size: 9, weight: .bold)).foregroundStyle(Theme.dim) }
+                                .buttonStyle(.plain).accessibilityLabel("Remove")
+                        }
+                        .padding(.leading, 4).padding(.trailing, 9).padding(.vertical, 4)
+                        .background(Theme.selection, in: Capsule())
                     }
-                    .padding(.horizontal, 10).padding(.vertical, 5)
-                    .background(Theme.surface2)
-                    .overlay(Rectangle().strokeBorder(Theme.lineStrong, lineWidth: 1))
                 }
+                TextField("", text: $query, prompt: Text(chosen.isEmpty ? "Name or number" : "Add someone else").foregroundStyle(Theme.faint))
+                    .textFieldStyle(.plain).font(.system(size: 14)).focused($focused).onSubmit(addTyped)
+                    .padding(.horizontal, 4)
             }
-            ConsoleField(placeholder: "name or number", text: $query, onSubmit: addTyped)
+            .padding(10)
+            .background(Theme.card, in: .rect(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14).strokeBorder(focused ? Theme.faint : Theme.line))
             VStack(spacing: 0) {
                 ForEach(suggestions, id: \.self) { n in
-                    Button { add(n) } label: {
-                        HStack {
-                            Text(model.store.name(for: n) ?? "use this number").font(Theme.mono(14))
-                            Spacer()
-                            Text(Numbers.pretty(n)).font(Theme.mono(12)).foregroundStyle(Theme.muted)
-                        }
-                        .padding(.horizontal, 12).padding(.vertical, 8)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    Hairline()
+                    Button { add(n) } label: { PersonLine(number: n, name: model.store.name(for: n) ?? "Use this number") }
+                        .buttonStyle(RowStyle())
                 }
             }
         }
+        .onAppear { focused = true }
     }
 
     private var suggestions: [String] {
@@ -95,7 +96,7 @@ struct FlowLayout: Layout {
     }
 }
 
-/// "new": one person opens a 1:1; two or more becomes an ito group.
+/// One person opens a conversation; two or more become a group.
 struct NewMessageSheet: View {
     @EnvironmentObject var model: AppModel
     @Environment(\.dismiss) private var dismiss
@@ -104,32 +105,51 @@ struct NewMessageSheet: View {
     @State private var relay = true
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            Text("> NEW").font(Theme.mono(16, bold: true)).tracking(1.8)
-            Caps("to")
+        SheetFrame(title: chosen.count > 1 ? "New Group" : "New Message") {
             RecipientPicker(chosen: $chosen)
-            if chosen.count > 1 {
-                GroupOptions(name: $name, relay: $relay)
-            }
-            Spacer(minLength: 0)
-            HStack {
-                Button("cancel") { dismiss() }.buttonStyle(ConsoleButton(kind: .ghost)).keyboardShortcut(.cancelAction)
-                Spacer()
-                Button(chosen.count > 1 ? "create group" : "start") {
-                    if chosen.count > 1 {
-                        model.saveGroup(id: nil, name: name, members: chosen, relay: relay)
-                    } else if let n = chosen.first {
-                        model.open(number: n)
-                    }
-                    dismiss()
+            if chosen.count > 1 { GroupOptions(name: $name, relay: $relay) }
+        } buttons: {
+            Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+            Button(chosen.count > 1 ? "Create Group" : "Continue") {
+                if chosen.count > 1 {
+                    model.saveGroup(id: nil, name: name, members: chosen, relay: relay)
+                } else if let n = chosen.first {
+                    model.open(number: n)
                 }
-                .buttonStyle(ConsoleButton(kind: .primary))
-                .disabled(chosen.isEmpty)
+                dismiss()
             }
+            .buttonStyle(SoftButton(prominent: true))
+            .disabled(chosen.isEmpty)
         }
-        .padding(28)
-        .frame(width: 520, height: 560)
-        .background(Theme.bg)
+    }
+}
+
+/// Title, content, buttons along the bottom.
+struct SheetFrame<Content: View, Buttons: View>: View {
+    let title: String
+    @ViewBuilder let content: Content
+    @ViewBuilder let buttons: Buttons
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(title).font(.system(size: 17, weight: .semibold)).padding(.horizontal, 22).padding(.top, 20).padding(.bottom, 12)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 18) { content }
+                    .padding(.horizontal, 22).padding(.vertical, 2)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            HStack(spacing: 10) {
+                Spacer(minLength: 0)
+                buttons
+            }
+            .buttonStyle(SoftButton())
+            .padding(.horizontal, 22).padding(.vertical, 16)
+        }
+        .frame(width: 480, height: 500)
+        .pane(Theme.pane)
+        .foregroundStyle(Theme.text)
+        .tint(Theme.highlight)
     }
 }
 
@@ -138,35 +158,22 @@ struct GroupOptions: View {
     @Binding var relay: Bool
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Caps("group name")
-            ConsoleField(placeholder: "e.g. trip", text: $name)
-            Toggle(isOn: $relay) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("relay replies to everyone").font(Theme.mono(14))
-                    Text(relay
-                         ? "a real group chat through your number. a reply from one person is forwarded to the others as \"name: text\". the first text each person gets says it's a group and who's in it. replies more than 2 h after the conversation goes quiet come only to you."
-                         : "everyone gets your message separately; replies come back only to you, threaded here. nobody sees anybody else.")
-                        .font(Theme.mono(12)).foregroundStyle(Theme.muted).fixedSize(horizontal: false, vertical: true)
+        VStack(alignment: .leading, spacing: 16) {
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Group name").font(.system(size: 12, weight: .medium)).foregroundStyle(Theme.dim)
+                SoftField(placeholder: "Trip", text: $name)
+            }
+            VStack(alignment: .leading, spacing: 5) {
+                Toggle(isOn: $relay) {
+                    Text("Replies go to everyone").font(.system(size: 13, weight: .medium)).frame(maxWidth: .infinity, alignment: .leading)
                 }
+                .toggleStyle(.switch).controlSize(.small).tint(Theme.good)
+                Text(relay
+                     ? "A real group chat through your number. A reply from one person is forwarded to the others as \"name: text\". The first text each person gets says it's a group and who's in it. Replies more than 2 hours after things go quiet come only to you."
+                     : "Everyone gets your message separately, and replies come back only to you. Nobody sees anybody else.")
+                    .font(.system(size: 12)).foregroundStyle(Theme.dim).fixedSize(horizontal: false, vertical: true)
             }
-            .toggleStyle(BoxToggle())
         }
-    }
-}
-
-/// [x] checkbox, console style.
-struct BoxToggle: ToggleStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        Button { configuration.isOn.toggle() } label: {
-            HStack(alignment: .top, spacing: 12) {
-                Text(configuration.isOn ? "[x]" : "[ ]").font(Theme.mono(14, bold: true))
-                    .foregroundStyle(configuration.isOn ? Theme.text : Theme.muted)
-                configuration.label
-            }
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
     }
 }
 
@@ -181,32 +188,28 @@ struct GroupEditor: View {
     @State private var confirmDelete = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            Text(group == nil ? "> NEW GROUP" : "> EDIT GROUP").font(Theme.mono(16, bold: true)).tracking(1.8)
-            Caps("people")
+        SheetFrame(title: group == nil ? "New Group" : "Edit Group") {
             RecipientPicker(chosen: $members)
             GroupOptions(name: $name, relay: $relay)
-            Spacer(minLength: 0)
-            HStack {
-                Button("cancel") { dismiss() }.buttonStyle(ConsoleButton(kind: .ghost)).keyboardShortcut(.cancelAction)
-                if let group {
-                    Button(confirmDelete ? "really delete" : "delete group") {
-                        if confirmDelete { model.deleteGroup(group.id); dismiss() } else { confirmDelete = true }
-                    }
-                    .buttonStyle(ConsoleButton(kind: .danger))
-                }
-                Spacer()
-                Button("save") {
-                    model.saveGroup(id: group?.id, name: name, members: members, relay: relay)
-                    dismiss()
-                }
-                .buttonStyle(ConsoleButton(kind: .primary))
-                .disabled(members.count < 2)
+            if group != nil {
+                Button("Delete Group…", role: .destructive) { confirmDelete = true }
+                    .buttonStyle(.plain).foregroundStyle(Theme.danger).font(.system(size: 13))
+            }
+        } buttons: {
+            Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
+            Button("Save") {
+                model.saveGroup(id: group?.id, name: name, members: members, relay: relay)
+                dismiss()
+            }
+            .buttonStyle(SoftButton(prominent: true))
+            .disabled(members.count < 2)
+        }
+        .confirmationDialog("Delete \(group?.name ?? "this group")?", isPresented: $confirmDelete) {
+            Button("Delete Group", role: .destructive) {
+                if let group { model.deleteGroup(group.id) }
+                dismiss()
             }
         }
-        .padding(28)
-        .frame(width: 540, height: 620)
-        .background(Theme.bg)
         .onAppear {
             name = group?.name ?? ""
             members = group?.members ?? prefill

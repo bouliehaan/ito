@@ -91,7 +91,7 @@ phone.
 sudo /usr/share/secondbrain/ito/enable-ito
 ```
 
-It prints one line, `http://<wall>:43761 <key>`. In ito on the Mac: settings → `// wall` →
+It prints one line, `http://<wall>:43761 <key>`. In ito on the Mac: Settings → Wall →
 paste it → set. The Mac hands it to the phone over the link; from then on the phone tells
 the wall by itself. The phone's screen and the Mac's settings both say whether the wall is
 answering. [DESIGN](docs/DESIGN.md#the-wall) has why it works this way.

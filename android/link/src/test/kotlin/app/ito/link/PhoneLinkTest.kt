@@ -27,7 +27,8 @@ class PhoneLinkTest {
         override fun pin(key: ByteArray, name: String) { pinned += key }
         override fun showPairing(code: String?, macName: String?) { if (code != null) codes += code }
         override fun hello() = JSONObject().put("name", "test phone")
-        override fun status() = JSONObject().put("batt", 100)
+        @Volatile var ims = "wifi"
+        override fun status() = JSONObject().put("batt", 100).put("ims", ims)
         override fun smsAfter(id: Long, limit: Int) = sms.filter { it.getLong("id") > id }.take(limit)
         override fun smsRecent(count: Int) = sms.takeLast(count)
         override fun smsIds() = sms.map { it.getLong("id") }.toLongArray()
@@ -115,6 +116,22 @@ class PhoneLinkTest {
         val deadline = System.currentTimeMillis() + 5_000
         while (link.trustedCount != 1 && System.currentTimeMillis() < deadline) Thread.sleep(20)
         assertEquals("one Mac, not a ghost of it as well", 1, link.trustedCount)
+    }
+
+    @Test
+    fun aPingBringsTheStatusUpToDate() {
+        val fresh = PhoneLink(host, port = 0, statusMs = 0).also { it.start() }
+        try {
+            val mac = Mac()
+            host.pinned += mac.key.pub
+            mac.connect(fresh.boundPort)
+            assertEquals("hello", mac.next().getString("t"))
+            assertEquals("wifi", mac.next().getString("ims"))
+            host.ims = "off" // and nothing on the phone says so
+            mac.send(JSONObject().put("t", "ping"))
+            assertEquals("pong", mac.next().getString("t"))
+            assertEquals("off", mac.next().getString("ims"))
+        } finally { fresh.stop() }
     }
 
     @Test

@@ -64,7 +64,10 @@ class BridgeService : Service() {
     }
 
     private val power = object : BroadcastReceiver() {
-        override fun onReceive(ctx: Context, intent: Intent) = refresh()
+        override fun onReceive(ctx: Context, intent: Intent) {
+            refresh()
+            bridge.bg { bridge.pushStatus() }
+        }
     }
 
     override fun onDestroy() {

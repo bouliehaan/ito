@@ -48,6 +48,7 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         bridge.listeners += onChange
+        bridge.checkIms()
         render()
     }
 

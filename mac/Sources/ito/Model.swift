@@ -43,7 +43,11 @@ struct Echo: Equatable {
     var failed = false
 }
 
-enum Section: String { case messages, calls, phone }
+/// Where the main window is. `phone` is "no phone paired yet": the window is the pairing screen.
+enum Place: String { case messages, calls, phone }
+
+/// The sidebar's mailboxes.
+enum ThreadFilter { case all, unread, groups }
 
 @MainActor
 final class AppModel: ObservableObject, LinkDelegate {
@@ -57,8 +61,12 @@ final class AppModel: ObservableObject, LinkDelegate {
     @Published var found: [LinkClient.Found] = []
     @Published var phone = PhoneInfo()
     @Published var threads: [ThreadSummary] = []
-    @Published var section: Section = .messages
+    @Published var section: Place = .messages { didSet { if section == .messages { markSelectedRead() } } }
+    @Published var threadFilter: ThreadFilter = .all
     @Published var selected: String? { didSet { markSelectedRead() } }
+    @Published var missedOnly = false
+    @Published var selectedCall: Int64?
+    @Published var composing = false
     @Published var call: CallInfo?
     @Published var callMuted = false { didSet { audio.muted = callMuted } }
     @Published var syncing = false
@@ -91,15 +99,23 @@ final class AppModel: ObservableObject, LinkDelegate {
     private var notifyAfterSms: Int64 = .max
     private var notifyAfterCall: Int64 = .max
 
-    init() {
-        // The debug-only snapshot and audio test runs (see App.swift) must not touch the real
-        // Keychain or history, nor knock the real ito off the link with the same key.
-        #if DEBUG
+    /// The debug-only snapshot and audio test runs (see App.swift) must not touch the real
+    /// Keychain or history, nor knock the real ito off the link with the same key. They don't
+    /// ring or post banners either: someone may be working at this Mac.
+    #if DEBUG
+    static let scratch: Bool = {
         let env = ProcessInfo.processInfo.environment
-        let scratch = env["ITO_SNAPSHOT"] != nil || env["ITO_AUDIOTEST"] != nil || env["ITO_CALLTEST"] != nil
-        #else
-        let scratch = false
-        #endif
+        return preview || env["ITO_SNAPSHOT"] != nil || env["ITO_AUDIOTEST"] != nil || env["ITO_CALLTEST"] != nil
+    }()
+    /// A window left open to look at (see Preview): no calls, so no microphone.
+    static let preview = ProcessInfo.processInfo.environment["ITO_PREVIEW"] != nil
+    #else
+    static let scratch = false
+    static let preview = false
+    #endif
+
+    init() {
+        let scratch = Self.scratch
         identity = scratch ? Identity(inMemory: true) : Identity()
         let path = scratch
             ? FileManager.default.temporaryDirectory.appendingPathComponent("ito-snapshot-\(UUID().uuidString)/ito.sqlite")
@@ -107,6 +123,7 @@ final class AppModel: ObservableObject, LinkDelegate {
         store = (try? Store(path: path)) ?? { fatalError("cannot open the local store at \(path.path)") }()
         link = LinkClient(identity: identity)
         link.delegate = self
+        link.isolated = scratch
         link.manualHost = manualHost.isEmpty ? nil : manualHost
         audio.onFrame = { [weak link, stats = callStats] frame in
             stats.out(frame)
@@ -145,12 +162,15 @@ final class AppModel: ObservableObject, LinkDelegate {
     // MARK: LinkDelegate
 
     func linkStateChanged(_ state: LinkClient.State) {
-        let wasPaired = paired != nil
         // Never a Keychain read here: this is the main thread, and a read can wait on a prompt.
         paired = identity.knownPhone
         let wasLinked = linked
         linkState = state
         if wasLinked && !linked { unreachableSince = Date() }
+        // Asked for and not here yet: ask again on the next link.
+        if !linked { askedPhotos = Set(photos.keys) }
+        // Paired, by hand or by a script: the pairing screen is done.
+        if section == .phone, paired != nil, !isPairing { section = .messages }
         if case .linked = state {
             unreachableSince = nil
             // What the Mac already had: anything newer, unread, arrived while it was away.
@@ -161,7 +181,6 @@ final class AppModel: ObservableObject, LinkDelegate {
             notifyAfterSms = .max
             notifyAfterCall = .max
             link.send(["t": "sync", "sms": store.maxSms, "mms": store.maxMms, "calls": store.maxCall, "contacts": store.contactsHash])
-            if section == .phone && !wasPaired { section = .messages }
         }
     }
 
@@ -279,6 +298,7 @@ final class AppModel: ObservableObject, LinkDelegate {
         rebuildQueued = true
         DispatchQueue.main.async { [self] in
             rebuildQueued = false
+            contactCache = [:]
             built = Conversations.build(store, ownNumber: phone.number)
             threads = Conversations.threads(store, built: built)
             if let n = selectNumberAfterSend, let t = threads.first(where: { $0.group == nil && $0.numbers.contains { Numbers.key($0) == n } }) {
@@ -294,6 +314,23 @@ final class AppModel: ObservableObject, LinkDelegate {
     func thread(_ key: String) -> ThreadSummary? { threads.first { $0.id == key } }
 
     func displayName(_ number: String) -> String { store.name(for: number) ?? Numbers.pretty(number) }
+
+    /// The store looks through every contact; a list asks for each row, so remember.
+    func contact(for number: String) -> Contact? {
+        let k = Numbers.key(number)
+        if let hit = contactCache[k] { return hit }
+        let c = store.contact(for: number)
+        contactCache[k] = .some(c)
+        return c
+    }
+    private var contactCache: [String: Contact?] = [:]
+
+    /// A contact's picture, asked for once per link, when somebody's row first shows.
+    func loadPhoto(of number: String) {
+        guard linked, let c = contact(for: number), c.ph, askedPhotos.insert(c.k).inserted else { return }
+        link.send(["t": "photo", "k": c.k])
+    }
+    private var askedPhotos = Set<String>()
 
     // MARK: while the Mac was away
 
@@ -312,7 +349,7 @@ final class AppModel: ObservableObject, LinkDelegate {
         let texts = store.sms.values.filter { $0.id > from.sms && $0.incoming && $0.r == 0 && !$0.rl }.sorted { $0.d < $1.d }
         if texts.count > 3 {
             let who = Array(Set(texts.map { displayName($0.a) })).sorted().prefix(4).joined(separator: ", ")
-            notifier.alert(title: "\(texts.count) texts while ito was away", body: who)
+            notifier.alert(title: "\(texts.count) texts while the phone was away", body: who)
         } else {
             for s in texts {
                 notifier.text(title: displayName(s.a), body: s.b, thread: s.g.map { "g:" + $0 } ?? "t:\(s.th)")
@@ -336,7 +373,7 @@ final class AppModel: ObservableObject, LinkDelegate {
         if phone.charging || (phone.battery ?? 100) > 20 { warnedBattery = false }
         if !phone.charging, let b = phone.battery, b <= 15, !warnedBattery {
             warnedBattery = true
-            notifier.alert(title: "phone battery low", body: "\(b)%, not charging")
+            notifier.alert(title: "Phone battery low", body: "\(b)%, not charging")
         }
         if phone.ims == "wifi" || phone.ims == "cellular" || phone.ims == "registering" {
             imsDownSince = nil
@@ -345,7 +382,7 @@ final class AppModel: ObservableObject, LinkDelegate {
             if imsDownSince == nil { imsDownSince = Date() }
             if !warnedIms, let since = imsDownSince, Date().timeIntervalSince(since) > 180 {
                 warnedIms = true
-                notifier.alert(title: "wi-fi calling is down on the phone", body: "texts and calls may not go through until it comes back.")
+                notifier.alert(title: "Wi-Fi Calling is down on the phone", body: "Texts and calls may not go through until it comes back.")
             }
         }
     }
@@ -382,7 +419,7 @@ final class AppModel: ObservableObject, LinkDelegate {
     /// Hand the phone the line enable-ito printed on the wall. Answers why not, when it can't.
     func setWall(_ line: String) -> String? {
         guard linked else { return "the phone has to be linked to change this." }
-        guard phone.wallCapable else { return "the phone's ito is older than this one. update it, then try again." }
+        guard phone.wallCapable else { return "the app on the phone is older than this one. update it, then try again." }
         guard let w = WallInfo.parse(line: line) else { return "that isn't the line enable-ito prints: http://<wall>:43761 <key>" }
         link.send(["t": "wall", "url": w.url, "key": w.key])
         return nil
@@ -486,6 +523,7 @@ final class AppModel: ObservableObject, LinkDelegate {
     func dial(_ number: String) {
         let n = number.filter { $0.isNumber || $0 == "+" || $0 == "*" || $0 == "#" }
         guard !n.isEmpty else { return }
+        if Self.preview { notice = "Calls are off in this preview."; return }
         wantAudio = "dial"
         callMuted = false
         // Audio now, not when the phone reports the call: a Bluetooth headset switches to
@@ -601,14 +639,14 @@ final class AppModel: ObservableObject, LinkDelegate {
     }
 
     private func startAudio() {
-        guard !audio.running else { return }
+        guard !audio.running, !Self.preview else { return }
         statsTimer?.invalidate()
         statsTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [stats = callStats] _ in
             audioLog.info("call audio: \(stats.report(), privacy: .public)")
         }
         CallAudio.requestMic { [weak self] ok in
             guard let self else { return }
-            guard ok else { self.notice = "ito needs the microphone for calls (system settings → privacy → microphone)"; return }
+            guard ok else { self.notice = "Calls need the microphone. Turn it on in System Settings → Privacy & Security → Microphone."; return }
             // The permission prompt can outlast the call: start only if a call still wants audio here.
             guard self.wantAudio != nil else { return self.stopAudio() }
             self.audio.start()
@@ -628,6 +666,10 @@ final class AppModel: ObservableObject, LinkDelegate {
         link.forgetPhone()
         store.wipe()
         phone = PhoneInfo()
+        photos = [:]
+        askedPhotos = []
+        selected = nil
+        selectedCall = nil
         rebuild()
         section = .phone
     }

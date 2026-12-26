@@ -18,15 +18,20 @@ import android.provider.Settings
 import android.provider.Telephony
 import android.telephony.AccessNetworkConstants
 import android.telephony.SubscriptionManager
+import android.telephony.ims.ImsException
 import android.telephony.ims.ImsManager
+import android.telephony.ims.ImsMmTelManager
 import android.telephony.ims.ImsReasonInfo
 import android.telephony.ims.ImsRegistrationAttributes
+import android.telephony.ims.ImsStateCallback
 import android.telephony.ims.RegistrationManager
 import android.util.Log
 import app.ito.link.Ctl
 import app.ito.link.DhKey
 import app.ito.link.Group
 import app.ito.link.GroupEngine
+import app.ito.link.ImsSource
+import app.ito.link.ImsWatch
 import app.ito.link.Numbers
 import app.ito.link.PhoneHost
 import app.ito.link.PhoneLink
@@ -37,6 +42,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.Executor
 import java.util.concurrent.Executors
 
 /**
@@ -72,14 +78,15 @@ class Bridge(val ctx: Context) : PhoneHost {
         private set
     @Volatile var linked = 0
         private set
-    @Volatile var ims = "unknown"
-        private set
     val listeners = CopyOnWriteArraySet<() -> Unit>()
     private fun changed() = listeners.forEach { it() }
     fun wallChanged() = changed()
 
     private val worker = HandlerThread("ito-watch").apply { start() }
     private val handler = Handler(worker.looper)
+    private val imsWatch = ImsWatch(PhoneIms(), { ms, f -> handler.postDelayed(f, ms) }) { changed(); pushStatus() }
+    val ims get() = imsWatch.state
+    fun checkIms() = imsWatch.check()
     private var started = false
     private var lastSms = 0L
     private var lastMms = 0L
@@ -99,11 +106,7 @@ class Bridge(val ctx: Context) : PhoneHost {
             lastMms = store.mmsIds().lastOrNull() ?: 0
             lastCall = store.callsRecent(1).lastOrNull()?.getLong("id") ?: 0
         }
-        try {
-            link.start()
-        } catch (e: Exception) {
-            Log.e(TAG, "cannot listen on ${PhoneLink.PORT}", e)
-        }
+        listen()
         advertise()
         watch(Telephony.Sms.CONTENT_URI, 400) { pushSms() }
         watch(Telephony.Mms.CONTENT_URI, 800) { pushMms() }
@@ -114,13 +117,16 @@ class Bridge(val ctx: Context) : PhoneHost {
         observe(Telephony.Mms.CONTENT_URI) { wall.changed() }
         wall.start()
         calls.startLegacy()
-        watchIms()
-        handler.postDelayed(object : Runnable {
-            override fun run() {
-                link.broadcast(status().put("t", "status"))
-                handler.postDelayed(this, 60_000)
-            }
-        }, 60_000)
+        checkIms()
+    }
+
+    private fun listen() {
+        try {
+            link.start()
+        } catch (e: Exception) {
+            Log.e(TAG, "cannot listen on ${PhoneLink.PORT}, trying again", e)
+            handler.postDelayed({ listen() }, 10_000)
+        }
     }
 
     // --- PhoneHost --------------------------------------------------------------
@@ -163,7 +169,18 @@ class Bridge(val ctx: Context) : PhoneHost {
         // Present (null when unset) means this phone can tell a wall, and takes "wall" and "seen".
         .put("wall", wall.describe())
 
+    /** Asked for by a Mac (it connected, or its last status is old): look again, not only at what is known. */
     override fun status(): JSONObject {
+        checkIms()
+        return statusNow()
+    }
+
+    /** Something in the status changed: every Mac hears now. */
+    fun pushStatus() {
+        runCatching { link.broadcast(statusNow().put("t", "status")) }.onFailure { Log.w(TAG, "no status", it) }
+    }
+
+    private fun statusNow(): JSONObject {
         val bm = ctx.getSystemService(BatteryManager::class.java)
         val sticky = ctx.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
         val cm = ctx.getSystemService(ConnectivityManager::class.java)
@@ -371,29 +388,58 @@ class Bridge(val ctx: Context) : PhoneHost {
         }
         nsd.registerService(info, NsdManager.PROTOCOL_DNS_SD, object : NsdManager.RegistrationListener {
             override fun onServiceRegistered(i: NsdServiceInfo) { Log.i(TAG, "advertised ${i.serviceName}") }
-            override fun onRegistrationFailed(i: NsdServiceInfo, code: Int) { Log.w(TAG, "mdns failed $code") }
+            override fun onRegistrationFailed(i: NsdServiceInfo, code: Int) {
+                Log.w(TAG, "mdns failed $code, trying again")
+                handler.postDelayed({ advertise() }, 30_000)
+            }
             override fun onServiceUnregistered(i: NsdServiceInfo) = Unit
             override fun onUnregistrationFailed(i: NsdServiceInfo, code: Int) = Unit
         })
     }
 
-    private fun watchIms() {
-        runCatching {
-            val sub = SubscriptionManager.getDefaultSmsSubscriptionId()
-            ctx.getSystemService(ImsManager::class.java).getImsMmTelManager(sub).registerImsRegistrationCallback(io, object : RegistrationManager.RegistrationCallback() {
-                override fun onRegistered(attributes: ImsRegistrationAttributes) {
-                    ims = if (attributes.transportType == AccessNetworkConstants.TRANSPORT_TYPE_WLAN) "wifi" else "cellular"
-                    imsChanged()
-                }
-                override fun onRegistering(attributes: ImsRegistrationAttributes) { ims = "registering"; imsChanged() }
-                override fun onUnregistered(info: ImsReasonInfo) { ims = "off"; imsChanged() }
-            })
-        }.onFailure { Log.i(TAG, "ims state unavailable: ${it.message}") }
-    }
+    /** Android's IMS registration, for [ImsWatch]. */
+    private inner class PhoneIms : ImsSource {
+        private val onHandler = Executor { handler.post(it) }
+        private var watching: ImsStateCallback? = null
+        private var watchingSub = SubscriptionManager.INVALID_SUBSCRIPTION_ID
 
-    private fun imsChanged() {
-        changed()
-        link.broadcast(status().put("t", "status"))
+        override fun listen(heard: (String) -> Unit): () -> Unit {
+            val sub = SubscriptionManager.getDefaultSmsSubscriptionId()
+            val mm = ctx.getSystemService(ImsManager::class.java).getImsMmTelManager(sub)
+            watchService(mm, sub)
+            val cb = object : RegistrationManager.RegistrationCallback() {
+                override fun onRegistered(attributes: ImsRegistrationAttributes) =
+                    heard(if (attributes.transportType == AccessNetworkConstants.TRANSPORT_TYPE_WLAN) "wifi" else "cellular")
+                override fun onRegistering(attributes: ImsRegistrationAttributes) = heard("registering")
+                override fun onUnregistered(info: ImsReasonInfo) = heard("off")
+            }
+            try {
+                mm.registerImsRegistrationCallback(onHandler, cb)
+            } catch (e: ImsException) {
+                Log.i(TAG, "ims state: ${e.message}")
+                if (e.code == ImsException.CODE_ERROR_SERVICE_UNAVAILABLE) throw ImsSource.Down("${e.message}")
+                throw e
+            }
+            return { mm.unregisterImsRegistrationCallback(cb) }
+        }
+
+        /** The IMS service coming, going or dying with the phone process: each is a reason to ask again. */
+        private fun watchService(mm: ImsMmTelManager, sub: Int) {
+            if (watching != null && watchingSub == sub) return
+            watching?.let { runCatching { mm.unregisterImsStateCallback(it) } }
+            watching = null
+            val cb = object : ImsStateCallback() {
+                override fun onAvailable() = checkIms()
+                override fun onUnavailable(reason: Int) = checkIms()
+                override fun onError() {
+                    if (watching === this) watching = null
+                    handler.postDelayed({ checkIms() }, 3_000)
+                }
+            }
+            runCatching { mm.registerImsStateCallback(onHandler, cb) }
+                .onSuccess { watching = cb; watchingSub = sub }
+                .onFailure { Log.i(TAG, "cannot watch the ims service: ${it.message}") }
+        }
     }
 
     @Suppress("MissingPermission")

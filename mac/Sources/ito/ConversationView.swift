@@ -7,6 +7,7 @@ struct ConversationView: View {
     @State private var draft = ""
     @State private var editingGroup = false
     @State private var promoting = false
+    @FocusState private var writing: Bool
 
     private var thread: ThreadSummary? { model.thread(key) }
     private var isNew: Bool { key.hasPrefix("new:") }
@@ -15,15 +16,30 @@ struct ConversationView: View {
     /// An old MMS group: it cannot be answered as MMS without mobile data.
     private var isMmsGroup: Bool { group == nil && numbers.count > 1 }
 
+    /// Lines of text stay readable however wide the window is.
+    private let column: CGFloat = 780
+
     var body: some View {
         VStack(spacing: 0) {
-            commandBar
-            Hairline()
-            transcript
-            Hairline()
-            if isMmsGroup { mmsGroupFooter } else { composer }
+            transcript(rows).fadingEdges()
+            Group { if isMmsGroup { mmsGroupFooter } else { composer } }
+                .frame(maxWidth: column)
+                .padding(.horizontal, 20).padding(.top, 2).padding(.bottom, 16)
         }
-        .background(Theme.bg)
+        .belowToolbar()
+        .toolbar {
+            paneHeader { header }
+            ToolbarItem(placement: .primaryAction) {
+                if group != nil {
+                    Button { editingGroup = true } label: { Label("Edit Group", systemImage: "person.2.badge.gearshape") }
+                        .help("Edit Group")
+                } else if numbers.count == 1 {
+                    Button { model.dial(numbers[0]) } label: { Label("Call", systemImage: "phone") }
+                        .help("Call \(title)")
+                        .disabled(!model.linked || model.call != nil)
+                }
+            }
+        }
         .onAppear { draft = model.drafts[key] ?? "" }
         .onDisappear { model.drafts[key] = draft }
         .sheet(isPresented: $editingGroup) {
@@ -34,24 +50,19 @@ struct ConversationView: View {
         }
     }
 
-    // MARK: command bar
+    // MARK: header
 
-    private var commandBar: some View {
-        HStack(spacing: 12) {
-            Text(">").font(Theme.mono(18)).foregroundStyle(Theme.muted)
-            Text(title.uppercased()).font(Theme.mono(16, bold: true)).tracking(1.8).lineLimit(1)
-            Text(subtitle).font(Theme.mono(12)).foregroundStyle(Theme.muted).lineLimit(1)
-            Spacer()
-            if group == nil, numbers.count == 1 {
-                Button("call") { model.dial(numbers[0]) }
-                    .buttonStyle(ConsoleButton(kind: .ghost, compact: true)).disabled(!model.linked || model.call != nil)
-            }
-            if group != nil {
-                Button("edit group") { editingGroup = true }.buttonStyle(ConsoleButton(kind: .ghost, compact: true))
+    private var header: some View {
+        HStack(spacing: 10) {
+            Avatar(number: group == nil && numbers.count == 1 ? numbers[0] : nil, name: title, size: 30)
+            VStack(alignment: .leading, spacing: 0) {
+                Text(title).font(.system(size: 14, weight: .semibold)).lineLimit(1)
+                if !subtitle.isEmpty { Text(subtitle).font(.system(size: 11)).foregroundStyle(Theme.dim).lineLimit(1) }
             }
         }
-        .padding(.horizontal, 22)
-        .frame(height: Metrics.header)
+        .foregroundStyle(Theme.text)
+        .frame(maxWidth: 320, alignment: .leading)
+        .padding(.leading, 10)
     }
 
     private var title: String {
@@ -60,9 +71,9 @@ struct ConversationView: View {
     }
 
     private var subtitle: String {
-        if let g = group { return (g.relay ? "relay" : "broadcast") + " · \(g.members.count) people" }
+        if let g = group { return "\(g.members.count) people · " + (g.relay ? "replies go to everyone" : "replies come only to you") }
         if numbers.count == 1, model.store.name(for: numbers[0]) != nil { return Numbers.pretty(numbers[0]) }
-        if numbers.count > 1 { return "mms group · \(numbers.count) people" }
+        if numbers.count > 1 { return "Picture-message group · \(numbers.count) people" }
         return ""
     }
 
@@ -70,7 +81,7 @@ struct ConversationView: View {
 
     private enum Row: Identifiable {
         case day(String, String)
-        case message(Message, showSender: Bool)
+        case message(Message, Spot)
         case echo(Echo)
         var id: String {
             switch self {
@@ -81,44 +92,47 @@ struct ConversationView: View {
         }
     }
 
-    private var rows: [Row] {
-        var out: [Row] = []
-        var lastDate: Int64 = 0
-        var lastSender = ""
-        let multi = group != nil || numbers.count > 1
-        for m in model.messages(key) {
-            if m.date - lastDate > 3_600_000 {
-                out.append(.day("d\(m.date)", Fmt.stamp(m.date)))
-                lastSender = ""
-            }
-            let who = m.incoming ? Numbers.key(m.sender) : "me"
-            out.append(.message(m, showSender: multi && m.incoming && who != lastSender))
-            lastSender = who
-            lastDate = m.date
-        }
-        for e in model.echoes where e.thread == key { out.append(.echo(e)) }
-        return out
+    /// One person's texts within five minutes of each other read as one block.
+    private func joined(_ a: Message, _ b: Message) -> Bool {
+        a.incoming == b.incoming && (!a.incoming || Numbers.key(a.sender) == Numbers.key(b.sender)) && b.date - a.date < 300_000
     }
 
-    private var transcript: some View {
+    private var rows: [Row] {
+        var out: [Row] = []
+        let all = model.messages(key)
+        let echoes = model.echoes.filter { $0.thread == key }
+        let multi = group != nil || numbers.count > 1
+        let lastMine = echoes.isEmpty ? all.last { !$0.incoming }?.id : nil
+        for (i, m) in all.enumerated() {
+            let gap = i == 0 || m.date - all[i - 1].date > 3_600_000
+            if gap { out.append(.day("d\(m.date)", Fmt.stamp(m.date))) }
+            out.append(.message(m, Spot(first: gap || !joined(all[i - 1], m), last: i == all.count - 1 || !joined(m, all[i + 1]),
+                                        multi: multi, newestMine: m.id == lastMine)))
+        }
+        return out + echoes.map(Row.echo)
+    }
+
+    private func transcript(_ rows: [Row]) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
-                LazyVStack(alignment: .leading, spacing: 8) {
+                LazyVStack(alignment: .leading, spacing: 2) {
                     ForEach(rows) { row in
                         switch row {
                         case .day(_, let text):
-                            Text("— \(text) —").font(Theme.mono(11.5)).foregroundStyle(Theme.muted)
-                                .frame(maxWidth: .infinity).padding(.vertical, 10)
-                        case .message(let m, let showSender):
-                            Bubble(message: m, showSender: showSender, groupId: group?.id)
+                            Text(text).font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.faint)
+                                .frame(maxWidth: .infinity).padding(.top, 18).padding(.bottom, 4)
+                        case .message(let m, let spot):
+                            Bubble(message: m, spot: spot, groupId: group?.id)
                         case .echo(let e):
                             EchoBubble(echo: e)
                         }
                     }
-                    Color.clear.frame(height: 1).id("bottom")
+                    Color.clear.frame(height: 12).id("bottom")   // clear of the fade
                 }
-                .padding(.horizontal, 24)
-                .padding(.vertical, 18)
+                .frame(maxWidth: column)
+                .padding(.horizontal, 20)
+                .padding(.top, 10)
+                .frame(maxWidth: .infinity)
             }
             .defaultScrollAnchor(.bottom)
             .onChange(of: rows.count) { proxy.scrollTo("bottom", anchor: .bottom) }
@@ -127,36 +141,43 @@ struct ConversationView: View {
 
     // MARK: composer
 
+    private var canSend: Bool { model.linked && !draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+
     private var composer: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .bottom, spacing: 10) {
-                ConsoleField(placeholder: model.linked ? placeholder : "phone not linked", text: $draft, axis: .vertical, onSubmit: send)
+                TextField("", text: $draft, prompt: Text(placeholder).foregroundStyle(Theme.faint), axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 14))
+                    .lineLimit(1...10)
+                    .focused($writing)
+                    .onSubmit(send)
                     .disabled(!model.linked)
-                Button("send", action: send)
-                    .buttonStyle(ConsoleButton(kind: .primary))
-                    .disabled(!model.linked || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    .padding(.vertical, 6)
+                Button(action: send) {
+                    Image(systemName: "arrow.up").font(.system(size: 13, weight: .bold)).foregroundStyle(canSend ? Theme.onHighlight : Theme.faint)
+                        .frame(width: 30, height: 30)
+                        .background(canSend ? Theme.highlight : Theme.selection, in: Circle())
+                }
+                .buttonStyle(.plain)
+                .disabled(!canSend)
+                .help("Send (⏎). New line: ⌥⏎")
+                .accessibilityLabel("Send")
             }
-            Text(footer).font(Theme.mono(11.5)).foregroundStyle(Theme.muted)
+            .padding(.leading, 16).padding(.trailing, 8).padding(.vertical, 8)
+            .floating(23)
+            .contentShape(Rectangle())
+            .onTapGesture { writing = true }
+            if Sms.segments(draft) > 1 {
+                Text("Sends as \(Sms.segments(draft)) texts").font(.system(size: 11)).foregroundStyle(Theme.faint).padding(.leading, 16)
+            }
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 14)
-        .background(Theme.elevated)
     }
 
     private var placeholder: String {
-        if let g = group { return g.relay ? "to everyone in \(g.name)" : "to each of \(g.members.count), separately" }
-        return "text"
-    }
-
-    private var footer: String {
-        var parts: [String] = []
-        let n = Sms.segments(draft)
-        if n > 1 { parts.append("\(n) sms") }
-        if let g = group {
-            parts.append(g.relay ? "relay: replies go to everyone" : "broadcast: replies come only to you")
-        }
-        parts.append("⏎ send · ⌥⏎ new line")
-        return parts.joined(separator: " · ")
+        guard model.linked else { return "Phone not connected" }
+        if let g = group { return g.relay ? "Message everyone in \(g.name)" : "Message each of \(g.members.count) people separately" }
+        return "Message \(title)"
     }
 
     private func send() {
@@ -169,96 +190,137 @@ struct ConversationView: View {
 
     private var mmsGroupFooter: some View {
         HStack(spacing: 14) {
-            Text("an mms group. mms needs mobile data the phone does not have.")
-                .font(Theme.mono(13)).foregroundStyle(Theme.dim)
-            Spacer()
-            Button("make it an ito group") { promoting = true }.buttonStyle(ConsoleButton(kind: .primary, compact: true))
+            Text("Replying here needs mobile data, which the phone doesn't have. A group of your own works without it.")
+                .font(.system(size: 13)).foregroundStyle(Theme.dim).fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 0)
+            Button("Make a Group") { promoting = true }.buttonStyle(SoftButton(prominent: true))
         }
-        .padding(18)
-        .background(Theme.elevated)
+        .padding(.horizontal, 16).padding(.vertical, 12)
+        .floating(20)
+    }
+}
+
+/// Where a message sits: at the head or foot of its block, and whether it is the newest of yours.
+struct Spot: Equatable {
+    var first: Bool
+    var last: Bool
+    var multi: Bool
+    var newestMine: Bool
+}
+
+struct BubbleShape: Shape {
+    let mine: Bool
+    var first = true
+    var last = true
+    func path(in rect: CGRect) -> Path {
+        let r: CGFloat = 17
+        let top = first ? r : 6, bottom = last ? r : 6
+        return UnevenRoundedRectangle(topLeadingRadius: mine ? r : top, bottomLeadingRadius: mine ? r : bottom,
+                                      bottomTrailingRadius: mine ? bottom : r, topTrailingRadius: mine ? top : r).path(in: rect)
     }
 }
 
 struct Bubble: View {
     @EnvironmentObject var model: AppModel
     let message: Message
-    let showSender: Bool
+    let spot: Spot
     let groupId: String?
 
     var body: some View {
-        HStack(alignment: .bottom, spacing: 0) {
-            if !message.incoming { Spacer(minLength: 90) }
-            VStack(alignment: message.incoming ? .leading : .trailing, spacing: 4) {
-                if showSender {
-                    Caps(model.displayName(message.sender), color: Theme.dim, size: 10.5).padding(.top, 6)
-                }
-                content
-                Text(meta).font(Theme.mono(11)).foregroundStyle(message.status == .failed ? Theme.danger : Theme.muted)
+        let faces = message.incoming && spot.multi
+        VStack(alignment: message.incoming ? .leading : .trailing, spacing: 3) {
+            if faces && spot.first {
+                Text(model.displayName(message.sender)).font(.system(size: 11, weight: .medium)).foregroundStyle(Theme.dim).padding(.leading, 47)
             }
-            if message.incoming { Spacer(minLength: 90) }
+            HStack(alignment: .bottom, spacing: 8) {
+                if faces {
+                    Avatar(number: message.sender, name: model.displayName(message.sender), size: 26).opacity(spot.last ? 1 : 0)
+                }
+                content.help(Fmt.stamp(message.date) + (status.map { " · " + $0 } ?? ""))
+            }
+            if let caption {
+                Text(caption).font(.system(size: 11)).foregroundStyle(message.status == .failed ? Theme.danger : Theme.faint)
+                    .padding(.leading, faces ? 47 : 13).padding(.trailing, 13).padding(.bottom, 2)
+            }
         }
+        .frame(maxWidth: .infinity, alignment: message.incoming ? .leading : .trailing)
+        .padding(message.incoming ? .trailing : .leading, 70)
+        .padding(.top, spot.first ? 8 : 0)
         .contextMenu { menu }
     }
 
     @ViewBuilder private var content: some View {
         switch message.kind {
         case .mmsUndownloaded:
-            VStack(alignment: .leading, spacing: 4) {
-                Text("picture message — not downloaded").font(Theme.mono(14)).foregroundStyle(Theme.dim)
-                Text("mms rides mobile data. ask them to send it as a text.").font(Theme.mono(12)).foregroundStyle(Theme.muted)
+            HStack(spacing: 10) {
+                Image(systemName: "photo").font(.system(size: 17)).foregroundStyle(Theme.faint)
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Picture not downloaded").font(.system(size: 13, weight: .medium)).foregroundStyle(Theme.dim)
+                    Text("Pictures need mobile data. Ask them to send it another way.").font(.system(size: 12)).foregroundStyle(Theme.faint)
+                }
             }
             .padding(.horizontal, 14).padding(.vertical, 10)
-            .overlay(Rectangle().strokeBorder(Theme.lineStrong, style: StrokeStyle(lineWidth: 1, dash: [4, 3])))
+            .overlay(BubbleShape(mine: false).stroke(Theme.line))
         case .mms, .text:
-            VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: message.incoming ? .leading : .trailing, spacing: 3) {
                 ForEach(message.parts.filter { $0.ct.hasPrefix("image/") }, id: \.pid) { p in
                     if let img = model.parts[p.pid] {
-                        Image(nsImage: img).resizable().scaledToFit().frame(maxWidth: 300, maxHeight: 360)
+                        Image(nsImage: img).resizable().scaledToFit().frame(maxWidth: 320, maxHeight: 380).clipShape(.rect(cornerRadius: 17))
                     } else {
-                        Button("show picture") { model.loadPart(p.pid) }.buttonStyle(ConsoleButton(kind: .ghost, compact: true))
+                        Button { model.loadPart(p.pid) } label: { Label("Show Picture", systemImage: "photo") }
+                            .buttonStyle(SoftButton())
                     }
                 }
-                if !message.body.isEmpty {
-                    Text(message.body).font(Theme.mono(15)).lineSpacing(3).textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
+                if !message.body.isEmpty { BubbleText(text: message.body, mine: !message.incoming, first: spot.first, last: spot.last) }
             }
-            .padding(.horizontal, 14).padding(.vertical, 10)
-            .frame(maxWidth: 560, alignment: .leading)
-            .background(message.incoming ? Theme.surface : Theme.surface2)
-            .overlay(Rectangle().strokeBorder(message.incoming ? Theme.line : Theme.lineStrong, lineWidth: 1))
         }
     }
 
-    private var meta: String {
-        var parts = [Fmt.clock(message.date)]
-        if message.recipients > 0 { parts.append("→ \(message.recipients)") }
+    private var status: String? {
+        let people = message.recipients > 0 ? " to \(message.recipients)" : ""
         switch message.status {
-        case .pending: parts.append("sending…")
-        case .sent: parts.append("sent")
-        case .delivered: parts.append("delivered")
+        case .pending: return "Sending…"
+        case .sent: return "Sent" + people
+        case .delivered: return "Delivered" + people
         case .failed:
-            parts.append(message.failedTo.isEmpty ? "failed" : "failed: " + message.failedTo.map(model.displayName).joined(separator: ", "))
-        case .none: break
+            return message.failedTo.isEmpty ? "Not delivered" : "Not delivered to " + message.failedTo.map(model.displayName).joined(separator: ", ")
+        case .none: return message.relayedTo > 0 ? "Relayed to \(message.relayedTo)" : nil
         }
-        if message.relayedTo > 0 { parts.append("relayed to \(message.relayedTo)") }
-        return parts.joined(separator: " · ")
+    }
+
+    /// Under the newest of yours, and wherever something is still going or went wrong. The rest is in the tooltip.
+    private var caption: String? {
+        spot.newestMine || message.status == .failed || message.status == .pending || (message.relayedTo > 0 && spot.last) ? status : nil
     }
 
     @ViewBuilder private var menu: some View {
-        Button("copy") {
+        Button("Copy") {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(message.body, forType: .string)
         }
         if message.incoming, let id = message.smsId {
             if groupId != nil {
-                Button("move out of the group (to a 1:1)") { model.refile(id, to: nil) }
+                Button("Move Out of the Group") { model.refile(id, to: nil) }
             } else {
                 ForEach(model.store.groups.filter { g in g.members.contains { Numbers.key($0) == Numbers.key(message.sender) } }, id: \.id) { g in
-                    Button(g.relay ? "move into #\(g.name) and relay it" : "move into #\(g.name)") { model.refile(id, to: g.id) }
+                    Button(g.relay ? "Move to \(g.name) and Relay It" : "Move to \(g.name)") { model.refile(id, to: g.id) }
                 }
             }
         }
+    }
+}
+
+struct BubbleText: View {
+    let text: String
+    let mine: Bool
+    var first = true
+    var last = true
+    var body: some View {
+        Text(text).font(.system(size: 14)).lineSpacing(2).textSelection(.enabled)
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.horizontal, 13).padding(.vertical, 8)
+            .background(mine ? Theme.mine : Theme.theirs, in: BubbleShape(mine: mine, first: first, last: last))
+            .frame(maxWidth: 540, alignment: mine ? .trailing : .leading)
     }
 }
 
@@ -266,16 +328,14 @@ struct EchoBubble: View {
     let echo: Echo
     var body: some View {
         HStack {
-            Spacer(minLength: 90)
-            VStack(alignment: .trailing, spacing: 4) {
-                Text(echo.body).font(Theme.mono(15)).lineSpacing(3)
-                    .padding(.horizontal, 14).padding(.vertical, 10)
-                    .frame(maxWidth: 560, alignment: .leading)
-                    .background(Theme.surface2.opacity(0.6))
-                    .overlay(Rectangle().strokeBorder(Theme.lineStrong, lineWidth: 1))
-                Text(echo.failed ? "failed" : "sending…").font(Theme.mono(11)).foregroundStyle(echo.failed ? Theme.danger : Theme.muted)
+            Spacer(minLength: 70)
+            VStack(alignment: .trailing, spacing: 3) {
+                BubbleText(text: echo.body, mine: true).opacity(echo.failed ? 1 : 0.6)
+                Text(echo.failed ? "Not delivered" : "Sending…").font(.system(size: 11))
+                    .foregroundStyle(echo.failed ? Theme.danger : Theme.faint).padding(.horizontal, 13)
             }
         }
+        .padding(.top, 8)
     }
 }
 

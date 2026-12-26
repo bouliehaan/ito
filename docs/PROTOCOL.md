@@ -59,14 +59,14 @@ phone → {"t":"auth","state":"trusted"}   once both sides said ok; both pin the
 | `audio` | `id`, `on` | take (or release) a call's audio on this Mac |
 | `wall` | `url`, `key` | the line `enable-ito` printed on the wall; `url: null` stops telling any wall. → `wall`, or `error` |
 | `seen` | `marks: {thread key: ms}` | shown here, by someone at the Mac, up to that time; the phone takes those cards off the wall. Thread keys as the Mac builds them: `t:<thread id>`, `g:<group id>` |
-| `ping` | | → `pong`. Every 15 s; the phone drops a Mac silent for 45 s |
+| `ping` | | → `pong`, and a `status` when the last one is 30 s old. Every 15 s; the phone drops a Mac silent for 45 s |
 
 ## phone → mac
 
 | t | fields |
 |---|---|
 | `hello` | `name`, `model`, `android`, `number`, `fp`, `system` (privileged install), `callAudio` (`ok` / `unsupported` / `needs-system-install`), `sms` (permissions ok), `wall` (see below; present, even as null, means the phone takes `wall` and `seen`) |
-| `status` | `batt`, `charging`, `plugged`, `temp`, `wifi`, `ims` (`wifi` / `cellular` / `registering` / `off` / `unknown`) — on connect, every 60 s, on IMS change |
+| `status` | `batt`, `charging`, `plugged`, `temp`, `wifi`, `ims` (`wifi` / `cellular` / `registering` / `off` / `unknown`) — on connect, on a `ping` once the last is 30 s old (a sleeping phone's own timers stand still), and when IMS or power changes. `ims` is asked again for each, `unknown` when the phone can't tell |
 | `sms` | `rows`, `done`? — upsert |
 | `sms.ids` | `ids`, `done` — the phone's full id list, chunked; the Mac deletes what is missing |
 | `mms` / `mms.ids` | same |

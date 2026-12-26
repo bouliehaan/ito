@@ -1,27 +1,31 @@
 import AppKit
 import CoreAudio
 import ItoKit
+import ScreenCaptureKit
 import SwiftUI
 
 @main
 struct ItoApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var delegate
 
-    init() { Theme.registerFonts() }
-
     var body: some Scene {
-        Window("ito", id: "main") {
+        Window("Messages", id: "main") {
             RootView()
                 .environmentObject(delegate.model)
-                .frame(minWidth: 1020, minHeight: 640)
+                .frame(minWidth: 940, minHeight: 600)
         }
-        .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 1240, height: 780)
+        .windowToolbarStyle(.unified)
+        .defaultSize(width: 1240, height: 800)
         .commands {
-            CommandGroup(replacing: .newItem) {}
+            CommandGroup(replacing: .newItem) {
+                Button("New Message") { delegate.model.composing = true }.keyboardShortcut("n")
+            }
+            SidebarCommands()
         }
 
-        MenuBarExtra {
+        Settings { SettingsView().environmentObject(delegate.model) }
+
+        MenuBarExtra(isInserted: .constant(!AppModel.scratch)) {
             MenuContent().environmentObject(delegate.model)
         } label: {
             MenuLabel().environmentObject(delegate.model)
@@ -34,6 +38,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     lazy var model = AppModel()
     private var panel: CallPanelController?
 
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // Out of the way (no Dock icon, no keyboard) until there is something to look at.
+        #if DEBUG
+        if AppModel.preview || ProcessInfo.processInfo.environment["ITO_AUDIOTEST"] != nil { NSApp.setActivationPolicy(.accessory) }
+        #endif
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         #if DEBUG
         // Before the model exists, so this never touches the link or the real store.
@@ -44,6 +55,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         #if DEBUG
         let env = ProcessInfo.processInfo.environment
         if let dir = env["ITO_SNAPSHOT"], let host = env["ITO_HOST"] { Snapshot.run(model: model, dir: dir, host: host) }
+        if let host = env["ITO_PREVIEW"] { Preview.run(model: model, host: host) }
         if let host = env["ITO_CALLTEST"] { CallTest.run(model: model, host: host) }
         #endif
     }
@@ -71,7 +83,8 @@ struct MenuLabel: View {
     @EnvironmentObject var model: AppModel
     var body: some View {
         let n = model.unreadTotal
-        Text(n > 0 ? "ito \(n)" : "ito")
+        Image(systemName: n > 0 ? "message.fill" : "message")
+        if n > 0 { Text("\(n)") }
     }
 }
 
@@ -80,16 +93,19 @@ struct MenuContent: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        Text(model.linked ? "linked to \(model.paired?.name ?? "phone")" : "not linked")
-        if let b = model.phone.battery, model.linked {
-            Text("phone \(b)%" + (model.phone.charging ? " · charging" : ""))
+        Text((model.paired?.name ?? "Phone") + ": " + model.linkSummary)
+        if model.linked {
+            Text(model.phone.imsText)
+            if let b = model.phone.battery { Text("Battery \(b)%" + (model.phone.charging ? ", charging" : "")) }
         }
         Divider()
-        Button("open ito") {
+        Button("Open Messages") {
             openWindow(id: "main")
             NSApp.activate()
         }
-        Button("quit") { NSApp.terminate(nil) }.keyboardShortcut("q")
+        SettingsLink { Text("Settings…") }
+        Divider()
+        Button("Quit") { NSApp.terminate(nil) }.keyboardShortcut("q")
     }
 }
 
@@ -106,15 +122,40 @@ enum Snapshot {
                 while !ok() && Date() < end { try? await Task.sleep(for: .milliseconds(100)) }
                 if !ok() { print("snapshot: timed out waiting for \(what)") }
             }
+            /// The window as the screen draws it, glass and toolbar included (macOS hands an app its own
+            /// windows without asking anyone). It stays behind whatever is being worked on.
             @MainActor func snap(_ name: String, window: NSWindow? = nil) async {
-                try? await Task.sleep(for: .milliseconds(700))
-                guard let w = window ?? NSApp.windows.first(where: { $0.title == "ito" }), let v = w.contentView,
-                      let rep = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return print("snapshot: no window for \(name)") }
-                v.cacheDisplay(in: v.bounds, to: rep)
-                try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: dir).appendingPathComponent(name + ".png"))
-                print("snapshot: \(name)")
+                try? await Task.sleep(for: .milliseconds(900))
+                guard let w = window ?? main else { return print("snapshot: no window for \(name)") }
+                do {
+                    let mine = try await SCShareableContent.currentProcess
+                    guard let screen = w.screen, let display = mine.displays.first(where: {
+                        $0.displayID == (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value }) else { return print("snapshot: \(name) is not on a screen") }
+                    let filter = SCContentFilter(display: display, including: mine.windows.filter { $0.windowID == CGWindowID(w.windowNumber) })
+                    let r = w.frame.insetBy(dx: -30, dy: -30).intersection(screen.frame)
+                    let c = SCStreamConfiguration()
+                    c.sourceRect = CGRect(x: r.minX - screen.frame.minX, y: screen.frame.maxY - r.maxY, width: r.width, height: r.height)
+                    c.width = Int(r.width * screen.backingScaleFactor)
+                    c.height = Int(r.height * screen.backingScaleFactor)
+                    c.showsCursor = false
+                    let img = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: c)
+                    try NSBitmapImageRep(cgImage: img).representation(using: .png, properties: [:])?
+                        .write(to: URL(fileURLWithPath: dir).appendingPathComponent(name + ".png"))
+                    print("snapshot: \(name)")
+                } catch { print("snapshot: \(name): \(error)") }
+            }
+            @MainActor func look(_ dark: Bool) { NSApp.appearance = NSAppearance(named: dark ? .darkAqua : .aqua) }
+            var main: NSWindow? { NSApp.windows.first { !($0 is NSPanel) && $0.styleMask.contains(.titled) && $0.canBecomeMain } }
+            func show<V: View>(_ v: V, _ size: NSSize) -> NSWindow {
+                let w = NSWindow(contentRect: NSRect(origin: NSPoint(x: 120, y: 120), size: size), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+                w.isReleasedWhenClosed = false
+                w.contentView = NSHostingView(rootView: v.environmentObject(model))
+                w.orderBack(nil)
+                return w
             }
 
+            look(true)
+            main?.orderBack(nil)
             await snap("0-unpaired")
             guard let phone = LinkClient.Found.manual(host) else { return }
             model.link.pair(with: phone)
@@ -123,7 +164,7 @@ enum Snapshot {
             model.link.confirmPairing(true)
             await wait("sync") { model.linked && !model.syncing && !model.threads.isEmpty }
 
-            model.saveGroup(id: nil, name: "trip", members: ["+15550100001", "+15550100002", "+15550100003"], relay: true)
+            model.saveGroup(id: nil, name: "Christmas dinner", members: ["+15550100001", "+15550100002", "+15550100003"], relay: true)
             await wait("group") { model.selected?.hasPrefix("g:") == true }
             if let key = model.selected { model.send("dinner at 8? i'll book somewhere", to: key) }
             await wait("replies", 25) { model.messages(model.selected ?? "").count >= 3 }
@@ -133,14 +174,82 @@ enum Snapshot {
             await snap("3-messages")
             model.section = .calls
             await snap("4-calls")
-            model.section = .phone
-            await snap("5-settings")
+            model.selectedCall = model.store.calls.values.first?.id
+            await snap("4-person")
             model.section = .messages
 
-            await wait("call", 25) { model.call?.state == "ringing" }
-            await snap("6-call", window: NSApp.windows.first { $0 is NSPanel })
+            // Calls are painted, not placed: nothing here may ring or open the microphone.
+            var c = CallInfo(id: "x", state: "ringing", number: "+15550100004", name: "Mira Okafor", dir: "in", since: 0, audio: false, full: true)
+            model.call = c
+            let panel = { NSApp.windows.first { $0 is CallNSPanel } }
+            await wait("panel") { panel() != nil }
+            await snap("6-ringing", window: panel())
+            c.state = "active"; c.audio = true; c.since = Int64(Date().timeIntervalSince1970 * 1000) - 74_000
+            model.call = c
+            await snap("7-active", window: panel())
             await snap("7-callbar")
+            model.callKeypad = true
+            model.dialed = "4417"
+            await snap("7-keypad", window: panel())
+            model.callKeypad = false
+            model.call = nil
+
+            let settings = show(SettingsView(), NSSize(width: 540, height: 560))
+            await snap("5-settings", window: settings)
+            let sheet = show(NewMessageSheet(), NSSize(width: 480, height: 500))
+            await snap("8-new", window: sheet)
+            let group = show(GroupEditor(group: model.store.groups.first, prefill: []), NSSize(width: 480, height: 500))
+            await snap("8-group", window: group)
+
+            look(false)
+            await snap("9-light")
+            await snap("9-light-settings", window: settings)
             NSApp.terminate(nil)
+        }
+    }
+}
+#endif
+
+#if DEBUG
+/// Dev only: the main window on the fake phone's messages, to look at and click around in.
+/// Unseen until it is filled; closing it quits.
+@MainActor
+enum Preview {
+    static func run(model: AppModel, host: String) {
+        Task { @MainActor in
+            func wait(_ what: String, _ seconds: Double = 15, _ ok: () -> Bool) async -> Bool {
+                let end = Date().addingTimeInterval(seconds)
+                while !ok() && Date() < end { try? await Task.sleep(for: .milliseconds(20)) }
+                if !ok() { print("preview: timed out waiting for \(what)") }
+                return ok()
+            }
+            func main() -> NSWindow? { NSApp.windows.first { !($0 is NSPanel) && $0.styleMask.contains(.titled) } }
+            guard await wait("window", 15, { main() != nil }), let w = main() else { return NSApp.terminate(nil) }
+            w.alphaValue = 0
+            w.ignoresMouseEvents = true
+            NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { _ in
+                MainActor.assumeIsolated { print("preview: closed"); NSApp.terminate(nil) }
+            }
+
+            guard let phone = LinkClient.Found.manual(host) else { return NSApp.terminate(nil) }
+            model.link.pair(with: phone)
+            guard await wait("code", 15, { if case .pairing(let c?, _, _) = model.linkState { return c.count == 6 } else { return false } }) else { return NSApp.terminate(nil) }
+            model.link.confirmPairing(true)
+            guard await wait("sync", 15, { model.linked && !model.syncing && !model.threads.isEmpty }) else { return NSApp.terminate(nil) }
+            model.saveGroup(id: nil, name: "Christmas dinner", members: ["+15550100001", "+15550100002", "+15550100003"], relay: true)
+            _ = await wait("group") { model.selected?.hasPrefix("g:") == true }
+            if let key = model.selected { model.send("dinner at 8? i'll book somewhere", to: key) }
+            _ = await wait("messages", 20) { model.messages(model.selected ?? "").count >= 3 }
+
+            if let s = NSScreen.screens.first?.visibleFrame {
+                w.setFrame(NSRect(x: s.midX - 620, y: s.midY - 400, width: 1240, height: 800), display: true)
+            }
+            NSApp.setActivationPolicy(.regular)
+            w.alphaValue = 1
+            w.ignoresMouseEvents = false
+            w.orderFrontRegardless()
+            try? await Task.sleep(for: .seconds(1))
+            for v in NSApp.windows where v.isVisible { print("preview: showing \"\(v.title)\" \(Int(v.frame.width))x\(Int(v.frame.height)) on \(v.screen?.localizedName ?? "no screen")") }
         }
     }
 }
@@ -210,6 +319,11 @@ enum CallTest {
 @MainActor
 enum AudioTest {
     static func run() {
+        // Nothing to look at: keep the window SwiftUI opens out of sight.
+        for w in NSApp.windows { w.alphaValue = 0; w.ignoresMouseEvents = true }
+        NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: nil, queue: .main) { n in
+            MainActor.assumeIsolated { (n.object as? NSWindow)?.alphaValue = 0; (n.object as? NSWindow)?.ignoresMouseEvents = true }
+        }
         let seconds = Int(ProcessInfo.processInfo.environment["ITO_AUDIOTEST"] ?? "") ?? 15
         let audio = CallAudio()
         let frames = Counter()

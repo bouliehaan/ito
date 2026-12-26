@@ -50,6 +50,7 @@ interface PhoneHost {
 class PhoneLink(
     private val host: PhoneHost,
     private val port: Int = PORT,
+    private val statusMs: Long = STATUS_MS,
     private val log: (String) -> Unit = { System.err.println("ito-link: $it") },
 ) {
     private val sessions = CopyOnWriteArrayList<Session>()
@@ -65,11 +66,17 @@ class PhoneLink(
     fun start() {
         val ss = ServerSocket()
         ss.reuseAddress = true
-        ss.bind(InetSocketAddress(port))
+        try { ss.bind(InetSocketAddress(port)) } catch (e: Exception) { ss.close(); throw e }
         server = ss
         Thread({
             while (!ss.isClosed) {
-                val s = try { ss.accept() } catch (e: Exception) { break }
+                val s = try { ss.accept() } catch (e: Exception) {
+                    if (ss.isClosed) break
+                    // One bad accept must not be the last: a port nobody serves looks like a phone that never answers.
+                    log("accept failed: $e")
+                    Thread.sleep(500)
+                    continue
+                }
                 if (sessions.size >= MAX_SESSIONS) { runCatching { s.close() }; continue }
                 Thread({ serve(s) }, "ito-session").apply { isDaemon = true }.start()
             }
@@ -171,6 +178,7 @@ class PhoneLink(
         internal fun isKey(key: ByteArray) = ch.remoteStatic.contentEquals(key)
         @Volatile private var localOk = false
         @Volatile private var remoteOk = false
+        @Volatile private var statusAt = 0L
 
         internal fun run() {
             when {
@@ -202,7 +210,12 @@ class PhoneLink(
                 return
             }
             when (t) {
-                "ping" -> post(JSONObject().put("t", "pong"))
+                "ping" -> {
+                    post(JSONObject().put("t", "pong"))
+                    // The Mac's ping, not a timer here: a sleeping phone's timers stand still.
+                    val age = System.currentTimeMillis() - statusAt
+                    if (age !in 0 until statusMs) runCatching { postStatus() }.onFailure { log("no status: $it") }
+                }
                 "sync" -> outq.execute { runCatching { sync(m) }.onFailure { log("sync failed: $it") } }
                 else -> runCatching { host.handle(this, m) }.onFailure {
                     post(JSONObject().put("t", "error").put("for", t).put("msg", it.message ?: it.toString()))
@@ -270,8 +283,13 @@ class PhoneLink(
             setReadTimeout(IDLE_TIMEOUT_MS)
             ch.sendJson(JSONObject().put("t", "auth").put("state", "trusted"))
             post(host.hello().put("t", "hello"))
-            post(host.status().put("t", "status"))
+            postStatus()
             host.onSessionsChanged(trustedCount)
+        }
+
+        private fun postStatus() {
+            statusAt = System.currentTimeMillis()
+            post(host.status().put("t", "status"))
         }
 
         // A live Mac pings every 15 s, so a trusted session that goes 45 s silent is gone.
@@ -394,6 +412,7 @@ class PhoneLink(
         private const val PAGE = 500
         private const val RECENT = 300
         private const val BATCH_BYTES = 48_000
+        private const val STATUS_MS = 30_000L
         private const val IDLE_TIMEOUT_MS = 45_000
         private const val PAIRING_TIMEOUT_MS = 150_000
     }

@@ -10,13 +10,13 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
 
     override init() {
         // UNUserNotificationCenter needs a real app bundle; `swift run` has none.
-        center = Bundle.main.bundleIdentifier == nil ? nil : UNUserNotificationCenter.current()
+        center = Bundle.main.bundleIdentifier == nil || AppModel.scratch ? nil : UNUserNotificationCenter.current()
         super.init()
         guard let center else { return }
         center.delegate = self
-        let reply = UNTextInputNotificationAction(identifier: "reply", title: "reply", options: [], textInputButtonTitle: "send", textInputPlaceholder: "")
-        let answer = UNNotificationAction(identifier: "answer", title: "answer", options: [])
-        let decline = UNNotificationAction(identifier: "decline", title: "decline", options: [.destructive])
+        let reply = UNTextInputNotificationAction(identifier: "reply", title: "Reply", options: [], textInputButtonTitle: "Send", textInputPlaceholder: "")
+        let answer = UNNotificationAction(identifier: "answer", title: "Answer", options: [])
+        let decline = UNNotificationAction(identifier: "decline", title: "Decline", options: [.destructive])
         center.setNotificationCategories([
             UNNotificationCategory(identifier: "text", actions: [reply], intentIdentifiers: []),
             UNNotificationCategory(identifier: "call", actions: [answer, decline], intentIdentifiers: []),
@@ -38,7 +38,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     func ringing(from who: String) {
         let c = UNMutableNotificationContent()
         c.title = who
-        c.body = "calling"
+        c.body = "Incoming call"
         c.sound = .default
         c.categoryIdentifier = "call"
         c.interruptionLevel = .timeSensitive
@@ -56,7 +56,7 @@ final class Notifier: NSObject, UNUserNotificationCenterDelegate {
     func missedCall(from who: String) {
         let c = UNMutableNotificationContent()
         c.title = who
-        c.body = "missed call"
+        c.body = "Missed call"
         post("missed-\(UUID().uuidString)", c)
     }
 
